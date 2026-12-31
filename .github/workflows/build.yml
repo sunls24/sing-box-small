@@ -1,0 +1,172 @@
+name: Build
+
+run-name: Build ${{ inputs.version || 'latest' }}
+
+on:
+  schedule:
+    - cron: "0 4 * * *"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Upstream tag or version (empty = latest stable, e.g. 1.14.13 or v1.15.0-beta.8)"
+        required: false
+        type: string
+
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build and Release
+    runs-on: ubuntu-latest
+    steps:
+      - name: Resolve version
+        id: resolve
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          if [[ -n "${INPUT_VERSION}" ]]; then
+            VERSION="${INPUT_VERSION#v}"
+          else
+            TAG=$(gh api repos/SagerNet/sing-box/releases/latest --jq '.tag_name')
+            VERSION="${TAG#v}"
+          fi
+
+          if [[ ! "${VERSION}" =~ ^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; then
+            echo "Invalid version: ${VERSION}" >&2
+            exit 1
+          fi
+
+          TAG="v${VERSION}"
+          RELEASE_EXISTS="false"
+          if ERR=$(gh api "repos/${GITHUB_REPOSITORY}/releases/tags/${TAG}" 2>&1 >/dev/null); then
+            RELEASE_EXISTS="true"
+          elif [[ "${ERR}" != *"HTTP 404"* ]]; then
+            echo "${ERR}" >&2
+            exit 1
+          fi
+
+          SHOULD_BUILD="true"
+          if [[ "${GITHUB_EVENT_NAME}" == "schedule" && "${RELEASE_EXISTS}" == "true" ]]; then
+            echo "Release ${TAG} already exists, skipping."
+            SHOULD_BUILD="false"
+          fi
+
+          {
+            echo "should_build=${SHOULD_BUILD}"
+            echo "tag=${TAG}"
+            echo "version=${VERSION}"
+            echo "release_exists=${RELEASE_EXISTS}"
+          } >> "${GITHUB_OUTPUT}"
+
+      - name: Checkout repo
+        if: steps.resolve.outputs.should_build == 'true'
+        uses: actions/checkout@v5
+        with:
+          path: meta
+
+      - name: Prepare upstream source
+        if: steps.resolve.outputs.should_build == 'true'
+        id: upstream
+        env:
+          TAG: ${{ steps.resolve.outputs.tag }}
+        run: |
+          set -euo pipefail
+          git clone --depth 1 --branch "${TAG}" --single-branch https://github.com/SagerNet/sing-box.git src
+          GO_VER=$(sed -nE 's/^go[[:space:]]+([0-9]+\.[0-9]+).*/~\1/p' src/go.mod | head -n 1)
+          if [[ -z "${GO_VER}" ]]; then
+            echo "Failed to resolve Go version from src/go.mod" >&2
+            exit 1
+          fi
+          echo "Using Go version: ${GO_VER}"
+          echo "go_version=${GO_VER}" >> "${GITHUB_OUTPUT}"
+
+      - name: Setup Go
+        if: steps.resolve.outputs.should_build == 'true'
+        uses: actions/setup-go@v7
+        with:
+          go-version: ${{ steps.upstream.outputs.go_version }}
+          check-latest: true
+          cache-dependency-path: src/go.sum
+
+      - name: Build and archive
+        if: steps.resolve.outputs.should_build == 'true'
+        env:
+          VERSION: ${{ steps.resolve.outputs.version }}
+        run: |
+          set -euo pipefail
+          BUILD_TAGS=$(tr -d '\r\n' < meta/BUILD_TAGS)
+          LDFLAGS_SHARED=$(tr -d '\r\n' < src/release/LDFLAGS)
+          mkdir -p dist
+
+          for target in linux/amd64 linux/arm64 darwin/amd64 darwin/arm64; do
+            GOOS="${target%/*}"
+            GOARCH="${target#*/}"
+            DIR_NAME="sing-box-${VERSION}-${GOOS}-${GOARCH}"
+            mkdir -p "dist/${DIR_NAME}"
+            (
+              cd src
+              CGO_ENABLED=0 GOOS="${GOOS}" GOARCH="${GOARCH}" \
+                go build -v -trimpath -o "../dist/${DIR_NAME}/sing-box" -tags "${BUILD_TAGS}" \
+                -ldflags "-X 'github.com/sagernet/sing-box/constant.Version=${VERSION}' ${LDFLAGS_SHARED} -s -w -buildid=" \
+                ./cmd/sing-box
+            )
+            cp src/LICENSE "dist/${DIR_NAME}/"
+            tar -C dist -czf "dist/${DIR_NAME}.tar.gz" "${DIR_NAME}"
+            rm -rf "dist/${DIR_NAME}"
+          done
+
+      - name: Publish release
+        if: steps.resolve.outputs.should_build == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ steps.resolve.outputs.tag }}
+          VERSION: ${{ steps.resolve.outputs.version }}
+          RELEASE_EXISTS: ${{ steps.resolve.outputs.release_exists }}
+        run: |
+          set -euo pipefail
+          BUILD_TAGS=$(tr -d '\r\n' < meta/BUILD_TAGS)
+          NOTES=$(printf 'Built from [SagerNet/sing-box@%s](https://github.com/SagerNet/sing-box/releases/tag/%s)\n\n```text\n%s\n```' "${TAG}" "${TAG}" "${BUILD_TAGS}")
+
+          CUR=$(tr -d '\r\n' < meta/VERSION 2>/dev/null || true)
+          IS_LATEST="false"
+          if [[ "${VERSION}" != *-* ]]; then
+            TOP=$(printf '%s\n%s\n' "${CUR}" "${VERSION}" | sort -V | tail -n 1)
+            [[ "${TOP}" == "${VERSION}" ]] && IS_LATEST="true"
+          fi
+
+          if [[ "${RELEASE_EXISTS}" == "true" ]]; then
+            gh release upload "${TAG}" dist/*.tar.gz --clobber
+            gh release edit "${TAG}" --notes "${NOTES}"
+          else
+            ARGS=(
+              --target "$(git -C meta rev-parse HEAD)"
+              --title "${TAG}"
+              --notes "${NOTES}"
+            )
+            if [[ "${VERSION}" == *-* ]]; then
+              ARGS+=(--prerelease)
+            elif [[ "${IS_LATEST}" == "true" ]]; then
+              ARGS+=(--latest)
+            else
+              ARGS+=(--latest=false)
+            fi
+            gh release create "${TAG}" dist/*.tar.gz "${ARGS[@]}"
+          fi
+
+          if [[ "${IS_LATEST}" == "true" && "${CUR}" != "${VERSION}" ]]; then
+            git -C meta pull --rebase origin "${GITHUB_REF_NAME}"
+            printf '%s\n' "${VERSION}" > meta/VERSION
+            git -C meta config user.name "github-actions[bot]"
+            git -C meta config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git -C meta add VERSION
+            git -C meta commit -m "chore: release ${TAG}"
+            git -C meta push origin "HEAD:${GITHUB_REF_NAME}"
+          fi
